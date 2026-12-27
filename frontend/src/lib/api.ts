@@ -175,7 +175,10 @@ export async function chatFollowup(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question, report, sources, provider, model }),
     })
-    if (!response.ok) throw new Error('Chat failed')
+    if (!response.ok) {
+      const detail = await safeParseError(response)
+      throw new Error(detail ?? 'Chat failed')
+    }
     const data = (await response.json()) as { answer: string }
     return data.answer ?? 'No response'
   } catch (err) {

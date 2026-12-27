@@ -7,7 +7,7 @@ logger = structlog.get_logger(__name__)
 
 def build_chat_prompt(question: str, report: str, sources: list[str]) -> str:
     """Build a prompt for the follow-up chat based on report context."""
-    source_list = "\n".join(f"- {s}" for s in sources[:20])
+    source_list = "\n".join(f"- [S{i}] {s}" for i, s in enumerate(sources[:20], start=1))
 
     return (
         f"You are a research assistant helping a user understand a report they generated.\n"

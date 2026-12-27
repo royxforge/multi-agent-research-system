@@ -128,8 +128,15 @@ export function KnowledgeGraph({ topic, sources, graphData }: Props) {
           url: n.url
         }))
       ]
+      // Accept both "links" (current backend) and "edges" (legacy/NetworkX default).
+      const rawLinks = graphData.links
+        ?? (graphData as { edges?: Array<{ source: string; target: string; weight?: number }> }).edges
+        ?? []
+      const nodeIds = new Set(nodes.map(n => n.id))
       const links: Link[] = [
-        ...(graphData.links || []).map(l => ({ source: l.source, target: l.target })),
+        ...rawLinks
+          .filter(l => nodeIds.has(l.source) && nodeIds.has(l.target))
+          .map(l => ({ source: l.source, target: l.target })),
         ...graphData.nodes.map(n => ({ source: 'root', target: n.id }))
       ]
       return { nodes, links }

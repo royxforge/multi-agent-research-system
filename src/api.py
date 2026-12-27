@@ -24,6 +24,7 @@ from src.utils.tracing import TraceLogger
 from src.tools.graph import build_citation_graph
 from src.tools.images import search_related_images, search_related_graphs
 from src.tools.pdf import PDFProcessor
+from src.tools.sources import deduplicate_documents, deduplicate_sources
 from src.tools.doi import resolve_dois_batch
 from src.tools.summarize import generate_simple_explanation, generate_timeline_data
 from src.tools.chat import build_chat_prompt
@@ -45,14 +46,7 @@ _SENSITIVE_LOG_FIELDS = frozenset({
 
 def _deduplicate_documents(documents: list) -> list:
     """Merge chunks sharing the same base URL into a single document for graph generation."""
-    unique = {}
-    for doc in documents:
-        base_url = re.sub(r'\s*\(part \d+\)$', '', doc["source"])
-        if base_url in unique:
-            unique[base_url]["content"] += "\n\n" + doc["content"]
-        else:
-            unique[base_url] = {"source": base_url, "content": doc["content"]}
-    return list(unique.values())
+    return deduplicate_documents(documents)
 
 
 def _safe_log_request(request: ResearchRequest) -> dict:
@@ -61,6 +55,38 @@ def _safe_log_request(request: ResearchRequest) -> dict:
         k: v
         for k, v in request.model_dump().items()
         if k not in _SENSITIVE_LOG_FIELDS and v is not None
+    }
+
+
+def _build_initial_state(request: ResearchRequest, job_id: str) -> AgentState:
+    """Build the in-memory graph state for a research request (secrets included)."""
+    return {
+        "query": request.topic,
+        "max_depth": request.max_depth,
+        "max_search_results": request.num_papers,
+        "provider": request.provider,
+        "openrouter_api_key": request.openrouter_api_key,
+        "api_key": request.api_key,
+        "model": request.model,
+        "critic_strictness": request.critic_strictness,
+        "encrypted_api_key": request.encrypted_api_key,
+        "encryption_iv": request.encryption_iv,
+        "encryption_salt": request.encryption_salt,
+        "encryption_passphrase": request.encryption_passphrase,
+        "uploaded_content": request.uploaded_content,
+        "job_id": job_id,
+        "seed": settings.default_seed,
+        "temperature": settings.default_temperature,
+        "top_p": settings.default_top_p,
+        "metadata": {
+            "job_id": job_id,
+            "start_time": datetime.now(timezone.utc).isoformat(),
+            "model": request.model or "default",
+            "provider": request.provider,
+            "retrieval_stats": {},
+            "pdf_stats": {},
+            "has_uploaded_content": request.uploaded_content is not None,
+        },
     }
 
 
@@ -237,20 +263,27 @@ async def health(probe: bool = False) -> dict:
             configured[name] = bool(key_field and getattr(settings, key_field, None))
 
     llm: dict[str, object] = {"configured": configured}
+    any_remote_configured = any(v for k, v in configured.items() if k != "ollama")
+
+    llm_ready = True
     if probe:
-        llm["ollama_reachable"] = await _ollama_reachable()
+        ollama_reachable = await _ollama_reachable()
+        llm["ollama_reachable"] = ollama_reachable
+        # With a probe we actually know whether a backend can serve requests.
+        llm_ready = ollama_reachable or any_remote_configured
 
     graph_loaded = app.state.graph is not None
-    # Without a probe we only know which backends are configured; ollama is the
-    # default and always counts as usable until proven otherwise.
-    healthy = graph_loaded and (configured["ollama"] or any(configured.values()))
+    # Without a probe only the process itself is checked (fast liveness); with
+    # a probe an unreachable default backend degrades readiness instead of
+    # reporting healthy forever just because "ollama" needs no credentials.
+    healthy = bool(graph_loaded and llm_ready)
 
-    # The status code carries the verdict: orchestrators and load balancers
-    # (k8s readiness probes, ALB health checks) only look at the code, so an
-    # unhealthy instance must not answer 200. The body keeps the detail for
-    # clients that want to know *why*.
+    # Missing graph means the instance cannot serve at all -> 503. A degraded
+    # LLM backend (probe only) keeps 200 with status "degraded"/healthy False
+    # so clients that only check the status code still get the body.
+    status_code = 200 if graph_loaded else 503
     return JSONResponse(
-        status_code=200 if healthy else 503,
+        status_code=status_code,
         content={
             "status": "ok" if healthy else "degraded",
             "version": app.version,
@@ -281,69 +314,67 @@ async def run_research_stream(request: ResearchRequest):
         app.state.graph = graph
 
     job_id = str(uuid.uuid4())
-    
-    # Zero-knowledge encryption params
     encryption_passphrase = request.encryption_passphrase
     encryption_salt = request.encryption_salt
-
-    initial_state: AgentState = {
-        "query": request.topic,
-        "max_depth": request.max_depth,
-        "max_search_results": request.num_papers,
-        "provider": request.provider,
-        "openrouter_api_key": request.openrouter_api_key,
-        "model": request.model,
-        "critic_strictness": request.critic_strictness,
-        "encrypted_api_key": request.encrypted_api_key,
-        "encryption_iv": request.encryption_iv,
-        "encryption_salt": encryption_salt,
-        "encryption_passphrase": encryption_passphrase,
-        "uploaded_content": request.uploaded_content,
-        "job_id": job_id,
-        "seed": settings.default_seed,
-        "temperature": settings.default_temperature,
-        "top_p": settings.default_top_p,
-        "metadata": {
-            "job_id": job_id,
-            "start_time": datetime.now(timezone.utc).isoformat(),
-            "model": request.model or "default",
-            "provider": request.provider,
-            "retrieval_stats": {},
-            "pdf_stats": {},
-            "has_uploaded_content": request.uploaded_content is not None,
-        }
-    }
+    initial_state = _build_initial_state(request, job_id)
+    node_names = ("research", "draft", "critique")
 
     async def event_generator():
         try:
             current_step = None
-            # Stream events from the graph
+            final_state: dict = dict(initial_state)
+            received_node_state = False
+            root_output: dict | None = None
+
+            # Single graph execution: stream events and accumulate the final
+            # state from node outputs instead of invoking the graph a second
+            # time (which would produce a different, unreported result).
             async for event in graph.astream_events(initial_state, version="v1"):
-                kind = event["event"]
-                
+                kind = event.get("event")
+                name = event.get("name")
+
                 # Filter for node start/end events to track progress
-                if kind == "on_chain_start" and event["name"] in ["research", "draft", "critique"]:
-                    current_step = event["name"]
-                    yield f"data: {json.dumps({'type': 'progress', 'step': event['name'], 'status': 'running'})}\n\n"
-                
-                elif kind == "on_chain_end" and event["name"] in ["research", "draft", "critique"]:
-                    yield f"data: {json.dumps({'type': 'progress', 'step': event['name'], 'status': 'completed'})}\n\n"
+                if kind == "on_chain_start" and name in node_names:
+                    current_step = name
+                    yield f"data: {json.dumps({'type': 'progress', 'step': name, 'status': 'running'})}\n\n"
+
+                elif kind == "on_chain_end" and name in node_names:
+                    yield f"data: {json.dumps({'type': 'progress', 'step': name, 'status': 'completed'})}\n\n"
                     current_step = None
-                
+                    output = event.get("data", {}).get("output")
+                    if isinstance(output, dict):
+                        final_state.update(output)
+                        received_node_state = True
+
                 elif kind == "on_chat_model_stream" and current_step == "draft":
-                    content = event["data"]["chunk"].content
+                    chunk = event.get("data", {}).get("chunk")
+                    content = getattr(chunk, "content", "") if chunk is not None else ""
+                    if isinstance(content, list):
+                        content = "".join(
+                            part.get("text", "") if isinstance(part, dict) else str(part)
+                            for part in content
+                        )
                     if content:
                         yield f"data: {json.dumps({'type': 'token', 'content': content})}\n\n"
 
-            # Get final state to return the result
-            final_state = await graph.ainvoke(initial_state)
+                elif kind == "on_chain_end" and name not in node_names:
+                    output = event.get("data", {}).get("output")
+                    if isinstance(output, dict):
+                        if any(key in output for key in ("draft", "documents", "metadata")):
+                            root_output = output
+                        elif len(output) == 1:
+                            inner = next(iter(output.values()))
+                            if isinstance(inner, dict) and any(
+                                key in inner for key in ("draft", "documents", "metadata")
+                            ):
+                                root_output = inner
+
+            if root_output and (not received_node_state or "draft" not in final_state):
+                final_state.update(root_output)
+
             draft = final_state.get("draft")
-            # Deduplicate sources by base URL (strip " (part N)" suffix)
-            raw_sources = [doc["source"] for doc in final_state.get("documents", [])]
-            sources = list(dict.fromkeys(
-                re.sub(r'\s*\(part \d+\)$', '', s) for s in raw_sources
-            ))
-            
+            sources = deduplicate_sources(final_state.get("documents", []))
+
             # Save graph execution trace (encrypted at rest if passphrase provided)
             tracer = TraceLogger(
                 job_id,
@@ -353,14 +384,15 @@ async def run_research_stream(request: ResearchRequest):
             tracer.save_graph_execution(final_state)
 
             # Update end time in metadata
-            metadata = final_state.get("metadata", {})
+            metadata = dict(final_state.get("metadata", {}))
             metadata["end_time"] = datetime.now(timezone.utc).isoformat()
+            final_state["metadata"] = metadata
             tracer.save_metadata(metadata)
-            
+
             if not draft:
                 yield f"data: {json.dumps({'type': 'error', 'message': 'Workflow produced no draft'})}\n\n"
             else:
-                graph_data = build_citation_graph(_deduplicate_documents(final_state.get("documents", [])))
+                graph_data = build_citation_graph(final_state.get("documents", []))
 
                 # Search for related images and graphs in parallel
                 images, graphs = await asyncio.gather(
@@ -404,8 +436,10 @@ async def run_research_stream(request: ResearchRequest):
                 yield f"data: {json.dumps({'type': 'result', 'data': result.model_dump()})}\n\n"
 
         except Exception as e:
+            # Log details server-side only; never leak internal exception text
+            # to SSE clients.
             logger.error("stream.error", error=str(e))
-            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'message': 'Research workflow failed'})}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
@@ -419,37 +453,9 @@ async def run_research(request: ResearchRequest) -> ResearchResponse:
         app.state.graph = graph
 
     job_id = str(uuid.uuid4())
-
     encryption_passphrase = request.encryption_passphrase
     encryption_salt = request.encryption_salt
-
-    initial_state: AgentState = {
-        "query": request.topic,
-        "max_depth": request.max_depth,
-        "max_search_results": request.num_papers,
-        "provider": request.provider,
-        "openrouter_api_key": request.openrouter_api_key,
-        "model": request.model,
-        "critic_strictness": request.critic_strictness,
-        "encrypted_api_key": request.encrypted_api_key,
-        "encryption_iv": request.encryption_iv,
-        "encryption_salt": encryption_salt,
-        "encryption_passphrase": encryption_passphrase,
-        "uploaded_content": request.uploaded_content,
-        "job_id": job_id,
-        "seed": settings.default_seed,
-        "temperature": settings.default_temperature,
-        "top_p": settings.default_top_p,
-        "metadata": {
-            "job_id": job_id,
-            "start_time": datetime.now(timezone.utc).isoformat(),
-            "model": request.model or "default",
-            "provider": request.provider,
-            "retrieval_stats": {},
-            "pdf_stats": {},
-            "has_uploaded_content": request.uploaded_content is not None,
-        }
-    }
+    initial_state = _build_initial_state(request, job_id)
 
     log_fields = _safe_log_request(request)
     logger.info("api.research.start", **log_fields, job_id=job_id)
@@ -478,14 +484,12 @@ async def run_research(request: ResearchRequest) -> ResearchResponse:
         logger.error("api.research.empty_draft")
         raise HTTPException(status_code=424, detail="Workflow did not produce a draft")
 
-    # Deduplicate sources by base URL (strip " (part N)" suffix)
-    raw_sources = [doc["source"] for doc in result.get("documents", [])]
-    sources = list(dict.fromkeys(
-        re.sub(r'\s*\(part \d+\)$', '', s) for s in raw_sources
-    ))
+    # Deduplicated sources are numbered [S1], [S2], ... in first-seen order,
+    # matching the citations in the draft and the graph node ids.
+    sources = deduplicate_sources(result.get("documents", []))
     logger.info("api.research.complete", sources=len(sources))
     
-    graph_data = build_citation_graph(_deduplicate_documents(result.get("documents", [])))
+    graph_data = build_citation_graph(result.get("documents", []))
 
     # Search for related images and graphs
     images = await asyncio.to_thread(search_related_images, request.topic, 8)
@@ -573,7 +577,7 @@ async def upload_pdf(file: UploadFile | None = File(None)):
         raise
     except Exception as exc:
         logger.error("upload.failed", error=str(exc))
-        raise HTTPException(status_code=500, detail=f"Failed to process PDF: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to process PDF")
 
 
 # ── Feature: Explain / Simplify ────────────────────────────────────
@@ -642,7 +646,7 @@ async def chat_followup(request: ChatRequest):
         return {"answer": answer}
     except Exception as exc:
         logger.error("chat.failed", error=str(exc))
-        raise HTTPException(status_code=500, detail=f"Chat failed: {exc}")
+        raise HTTPException(status_code=500, detail="Chat failed")
 
 
 

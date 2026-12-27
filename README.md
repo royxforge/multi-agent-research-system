@@ -30,6 +30,7 @@
 - [Installation](#installation)
 - [Usage](#usage)
 - [Related Work](#related-work)
+- [Reliability and Security](#reliability-and-security)
 - [Citation](#citation)
 
 ---
@@ -427,6 +428,11 @@ DEEPSEEK_API_KEY=sk-...
 - [Unsupervised Confidence Estimation](https://github.com/royxforge/unsupervised-confidence-estimation) - The Critic's revision loop (up to 3 passes, gated on a quality score) is a coarse-grained analog of that project's label-free confidence signal: both let a system flag its own low-confidence output before a human sees it, without requiring ground truth to do so.
 
 ---
+
+## Reliability and Security
+
+- Source identifiers now map consistently to deduplicated base URLs across reports, citations, graphs, and chat; encrypted credentials remain encrypted in workflow state.
+- PDF downloads revalidate every redirect and the connected peer IP; SSE parsing and stop/error handling are buffered and race-safe, with sanitized API errors.
 
 ## Citation
 

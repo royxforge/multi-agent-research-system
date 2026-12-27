@@ -115,6 +115,11 @@ python -m benchmarks.run_benchmarks
 
 Ensure no regressions in key metrics.
 
+### Regression coverage
+
+Run `python -m pytest tests/test_audit_regressions.py -v` with the backend suite. From a source checkout, set `PYTHONPATH=.` if needed; type-check the frontend with `npx tsc --noEmit --tsBuildInfoFile node_modules/tsconfig.check.tsbuildinfo` from `frontend/`.
+
+
 ## Pull Request Process
 
 1. Create a new branch from `main`:

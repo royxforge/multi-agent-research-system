@@ -5,29 +5,28 @@ from typing import List, Dict, Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from src.agents.state import DocumentPayload
+from src.tools.sources import deduplicate_sources
 
 def validate_citations(draft: str, documents: List[DocumentPayload]) -> List[str]:
     """
-    Verify that all citations in the draft (e.g. [S1], [S2]) exist in the provided documents.
+    Verify that all citations in the draft (e.g. [S1], [S2]) exist in the provided sources.
     Returns a list of invalid citation markers.
+
+    ``[S#]`` numbers map to unique base source URLs (chunks of the same paper
+    share one number), matching the draft evidence bank and API response.
     """
     # Extract all citation markers like [S1], [S12], etc.
     citations = re.findall(r"\[S(\d+)\]", draft)
-    
-    # Get valid indices from documents (assuming 1-based indexing in draft)
-    # In draft_node, we format sources starting from 1.
-    # But documents list is 0-indexed.
-    # We need to know how many documents were passed to the draft.
-    # The draft prompt uses [S1], [S2]... corresponding to documents[0], documents[1]...
-    
-    valid_indices = set(range(1, len(documents) + 1))
-    
+
+    # Unique base URLs are numbered from 1 in first-seen order.
+    valid_indices = set(range(1, len(deduplicate_sources(documents)) + 1))
+
     invalid_citations = []
     for citation in citations:
         idx = int(citation)
         if idx not in valid_indices:
             invalid_citations.append(f"[S{idx}]")
-            
+
     return sorted(list(set(invalid_citations)))
 
 async def detect_hallucinations(draft: str, documents: List[DocumentPayload], llm: Any) -> Dict[str, Any]:
@@ -99,29 +98,58 @@ def check_factual_consistency(draft: str, documents: List[DocumentPayload]) -> L
     """
     # Flatten document content
     full_text = " ".join([doc["content"] for doc in documents])
-    full_lower = full_text.lower()
 
     unverified = []
     for sentence in re.split(r"(?<=[.!?])\s+", draft):
         sent_numbers = set(re.findall(r'\b\d+(?:\.\d+)?%?', sentence))
         if not sent_numbers:
             continue
-        tokens = {t.lower() for t in re.findall(r"[A-Za-z]{4,}", sentence)}
+        tokens = {
+            t.lower()
+            for t in re.findall(r"[A-Za-z]{4,}", sentence)
+            if t.lower() not in _STOPWORDS
+        }
         for num in sent_numbers:
-            if num.lower() not in full_lower or not _number_has_context(num, tokens, full_text):
+            if not _number_has_context(num, tokens, full_text):
                 unverified.append(num + " (in: " + sentence[:80] + ")")
 
     return sorted(set(unverified))
 
 
+# Common words that carry no claim-specific meaning; sharing one of these
+# between a number's neighbourhood and the draft sentence must not count as
+# supporting context.
+_STOPWORDS = frozenset({
+    "about", "according", "after", "also", "although", "among", "another", "based",
+    "because", "been", "before", "being", "between", "both", "could", "does", "each",
+    "found", "from", "further", "have", "having", "here", "into", "just", "like",
+    "many", "more", "most", "much", "must", "only", "other", "over", "reported",
+    "same", "shall", "show", "shows", "should", "since", "some", "such", "than",
+    "that", "their", "them", "then", "there", "these", "they", "this", "those",
+    "through", "under", "until", "used", "using", "very", "were", "what", "when",
+    "where", "which", "while", "will", "with", "within", "without", "would",
+})
+
+# Numeric boundaries: "10" must not match inside "100" or "10.5", and "5" must
+# not match inside "0.5", while sentence punctuation after a number is allowed.
+_NUMBER_BEFORE = r"(?<!\d)(?<!\d[.,])"
+_NUMBER_AFTER = r"(?!\d)(?![.,]\d)"
+
+
+def _number_pattern(num: str) -> re.Pattern[str]:
+    return re.compile(_NUMBER_BEFORE + re.escape(num) + _NUMBER_AFTER, re.IGNORECASE)
+
+
 def _number_has_context(num: str, tokens: set, full_text: str, window: int = 40) -> bool:
-    """Check whether any occurrence of num has a shared token nearby."""
-    pattern = re.compile(re.escape(num), re.IGNORECASE)
+    """Check whether any exact occurrence of num has a shared significant token nearby."""
+    pattern = _number_pattern(num)
     for match in pattern.finditer(full_text):
         start = max(0, match.start() - window)
         end = min(len(full_text), match.end() + window)
-        neighbourhood = full_text[start:end].lower()
-        if any(token in neighbourhood for token in tokens):
+        if not tokens:
+            return True
+        nearby = set(re.findall(r"[a-z]{4,}", full_text[start:end].lower()))
+        if tokens & nearby:
             return True
     return False
 
