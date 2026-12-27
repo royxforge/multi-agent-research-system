@@ -31,6 +31,10 @@ Please include the following information in your report:
 
 This information will help us triage your report more quickly.
 
+## Implementation security notes
+
+- PDF redirects and resolved peer addresses are revalidated to reduce SSRF exposure; remote paper content remains untrusted input. Encrypted credential fields should stay encrypted end-to-end and must not be logged or placed in plaintext request fallbacks.
+
 ## Preferred Languages
 
 We prefer all communications to be in English.

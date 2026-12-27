@@ -17,6 +17,7 @@ from src.config import get_settings
 from src.tools.pdf import parse_pdf, PDFProcessor
 from src.tools.search import search_papers
 from src.tools.ranking import rank_documents, chunk_text
+from src.tools.sources import grouped_sources
 from src.tools.validation import validate_citations, check_factual_consistency
 from src.utils.crypto import decrypt_api_key
 from src.utils.tracing import TraceLogger
@@ -208,7 +209,9 @@ async def research_node(state: AgentState) -> AgentState:
     logger.info("node.research.start", query=query, limit=limit)
     
     start_time = time.time()
-    urls = search_papers(query, limit=limit)
+    # search_papers performs synchronous network I/O; run it off the event loop
+    # so concurrent requests and the async PDF downloads are not blocked.
+    urls = await asyncio.to_thread(search_papers, query, limit=limit)
     
     metadata["retrieval_stats"] = {
         "found_urls": len(urls),
@@ -258,9 +261,13 @@ async def research_node(state: AgentState) -> AgentState:
     print(f"Selected top {len(ranked_documents)} chunks.")
     logger.info("node.research.complete", documents=len(ranked_documents))
     
-    # Save intermediate metadata
+    # Save intermediate metadata (encrypted at rest when a passphrase was supplied)
     if job_id != "unknown":
-        tracer = TraceLogger(job_id)
+        tracer = TraceLogger(
+            job_id,
+            encryption_passphrase=state.get("encryption_passphrase"),
+            encryption_salt=state.get("encryption_salt"),
+        )
         tracer.save_metadata(metadata)
 
     return {
@@ -297,7 +304,7 @@ async def draft_node(state: AgentState) -> AgentState:
 
     settings = get_settings()
     provider = state.get("provider", "ollama")
-    api_key = state.get("openrouter_api_key")
+    api_key = state.get("api_key") or state.get("openrouter_api_key")
     model = state.get("model")
     job_id = state.get("job_id", "unknown")
     
@@ -306,27 +313,24 @@ async def draft_node(state: AgentState) -> AgentState:
     temperature = state.get("temperature", settings.default_temperature)
     top_p = state.get("top_p", settings.default_top_p)
 
-    # Zero-knowledge: decrypt API key from encrypted fields if provided
-    encryption_passphrase = state.get("encryption_passphrase")
+    # Zero-knowledge: decrypt API key from encrypted fields if provided.
+    # Keep the values on the in-memory state so later nodes (and a second
+    # revision pass) can decrypt too; TraceLogger redacts them before writing.
+    trace_passphrase = state.get("encryption_passphrase")
+    trace_salt = state.get("encryption_salt")
     encrypted_api_key = state.get("encrypted_api_key")
     encryption_iv = state.get("encryption_iv")
-    encryption_salt = state.get("encryption_salt")
 
     resolved_api_key: str | None = api_key
-    if encryption_passphrase and encrypted_api_key and encryption_iv and encryption_salt:
+    if trace_passphrase and encrypted_api_key and encryption_iv and trace_salt:
         try:
             resolved_api_key = decrypt_api_key(
-                encrypted_api_key, encryption_iv, encryption_salt, encryption_passphrase
+                encrypted_api_key, encryption_iv, trace_salt, trace_passphrase
             )
             logger.debug("api_key.decrypted", provider=provider)
         except ValueError as exc:
             raise ValueError(f"Failed to decrypt API key for {provider}: {exc}") from exc
 
-    # Minimize passphrase memory exposure — drop references now that decryption is done
-    encryption_passphrase = None
-    state.pop("encryption_passphrase", None)
-    state.pop("encryption_salt", None)
-    
     llm = _get_llm(
         provider=provider,
         model=model,
@@ -335,8 +339,8 @@ async def draft_node(state: AgentState) -> AgentState:
         temperature=temperature,
         top_p=top_p,
     )
-    # Drop local references to the decrypted key (best-effort, matching the
-    # passphrase handling above; the client built above holds its own copy).
+    # Drop local references to the decrypted key (best-effort; the client
+    # built above holds its own copy).
     resolved_api_key = None
     api_key = None
 
@@ -367,8 +371,8 @@ async def draft_node(state: AgentState) -> AgentState:
     if job_id != "unknown":
         tracer = TraceLogger(
             job_id,
-            encryption_passphrase=encryption_passphrase,
-            encryption_salt=encryption_salt,
+            encryption_passphrase=trace_passphrase,
+            encryption_salt=trace_salt,
         )
         tracer.log_llm_call(
             step=f"draft_revision_{revisions}",
@@ -383,16 +387,25 @@ async def draft_node(state: AgentState) -> AgentState:
         metadata["draft_length"] = len(draft_text)
         tracer.save_metadata(metadata)
 
+    # Drop local passphrase reference now that tracing/decryption are done.
+    trace_passphrase = None
+    trace_salt = None
+
     print("Draft generation complete.")
     logger.info("node.draft.complete", char_count=len(draft_text))
     return {**state, "draft": draft_text}
 
 
 def _format_sources(documents: List[DocumentPayload]) -> str:
+    """Format the evidence bank using one ``[S#]`` number per unique source.
+
+    Multiple chunks from the same paper are merged under the same number so
+    citation validation, graph nodes and the API ``sources`` list all agree.
+    """
     formatted = []
-    for idx, doc in enumerate(documents, start=1):
-        snippet = doc["content"][:1500]
-        formatted.append(f"[S{idx}] Source: {doc['source']}\nSnippet: {snippet}")
+    for idx, (url, contents) in enumerate(grouped_sources(documents), start=1):
+        snippet = "\n\n".join(content[:1500] for content in contents)
+        formatted.append(f"[S{idx}] Source: {url}\nSnippet: {snippet}")
     return "\n\n".join(formatted)
 
 
@@ -454,7 +467,7 @@ async def critique_node(state: AgentState) -> AgentState:
 
     settings = get_settings()
     provider = state.get("provider", "ollama")
-    api_key = state.get("openrouter_api_key")
+    api_key = state.get("api_key") or state.get("openrouter_api_key")
     model = state.get("model")
     job_id = state.get("job_id", "unknown")
     
@@ -464,16 +477,16 @@ async def critique_node(state: AgentState) -> AgentState:
     top_p = state.get("top_p", settings.default_top_p)
 
     # Zero-knowledge: decrypt API key from encrypted fields if provided
-    encryption_passphrase = state.get("encryption_passphrase")
+    trace_passphrase = state.get("encryption_passphrase")
+    trace_salt = state.get("encryption_salt")
     encrypted_api_key = state.get("encrypted_api_key")
     encryption_iv = state.get("encryption_iv")
-    encryption_salt = state.get("encryption_salt")
 
     resolved_api_key: str | None = api_key
-    if encryption_passphrase and encrypted_api_key and encryption_iv and encryption_salt:
+    if trace_passphrase and encrypted_api_key and encryption_iv and trace_salt:
         try:
             resolved_api_key = decrypt_api_key(
-                encrypted_api_key, encryption_iv, encryption_salt, encryption_passphrase
+                encrypted_api_key, encryption_iv, trace_salt, trace_passphrase
             )
             logger.debug("api_key.decrypted", provider=provider)
         except ValueError as exc:
@@ -530,12 +543,15 @@ async def critique_node(state: AgentState) -> AgentState:
     
     critique_data = _parse_critique(response)
     
-    # Log trace (with encryption at rest if passphrase is available)
+    # Log trace (with encryption at rest if passphrase is available) and reuse
+    # the same encrypted logger for metadata so it never overwrites the
+    # metadata file with plaintext.
+    tracer: TraceLogger | None = None
     if job_id != "unknown":
         tracer = TraceLogger(
             job_id,
-            encryption_passphrase=encryption_passphrase,
-            encryption_salt=encryption_salt,
+            encryption_passphrase=trace_passphrase,
+            encryption_salt=trace_salt,
         )
         tracer.log_llm_call(
             step=f"critique_revision_{state.get('revision_count', 0)}",
@@ -545,37 +561,75 @@ async def critique_node(state: AgentState) -> AgentState:
             duration=duration
         )
 
-    score = critique_data.get("score", 0)
+    trace_passphrase = None
+    trace_salt = None
+
+    score = critique_data["score"]
     needs_revision = bool(
         score < threshold
-        or critique_data.get("hallucination_score", 0) > 0.4
-        or critique_data.get("is_vague", False)
+        or critique_data["hallucination_score"] > 0.4
+        or critique_data["is_vague"]
         or bool(invalid_citations)  # Force revision if citations are invalid
     )
     revisions = state.get("revision_count", 0)
+    feedback = critique_data["feedback"]
     if needs_revision:
-        print(f"Critique: Needs revision (Score: {score}/{threshold}, Feedback: {critique_data.get('feedback')[:50]}...)")
+        print(f"Critique: Needs revision (Score: {score}/{threshold}, Feedback: {feedback[:50]}...)")
         revisions += 1
     else:
         print(f"Critique: Passed (Score: {score}/{threshold})")
 
     payload: CritiquePayload = {
-        "score": float(critique_data.get("score", 0)),
-        "hallucination_score": float(critique_data.get("hallucination_score", 0)),
-        "is_vague": bool(critique_data.get("is_vague", False)),
-        "feedback": critique_data.get("feedback", "Provide clearer evidence alignment."),
+        "score": score,
+        "hallucination_score": critique_data["hallucination_score"],
+        "is_vague": critique_data["is_vague"],
+        "feedback": feedback,
         "needs_revision": needs_revision,
     }
     
     # Update metadata
-    if job_id != "unknown":
+    if job_id != "unknown" and tracer is not None:
         metadata = state.get("metadata", {})
         metadata["critique_cycles"] = revisions
-        tracer = TraceLogger(job_id)
         tracer.save_metadata(metadata)
         
-    logger.info("node.critique.complete", needs_revision=needs_revision, revisions=revisions)
+    logger.info("node.critique.complete", needs_revision=needs_revision, score=score, revisions=revisions)
     return {**state, "critique": payload, "revision_count": revisions}
+
+
+def _coerce_float(value: Any, default: float = 0.0) -> float:
+    """Best-effort float coercion that never raises on malformed LLM output."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        try:
+            result = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return result if result == result else default  # reject NaN
+    if isinstance(value, str):
+        try:
+            result = float(value.strip().rstrip("%"))
+        except (TypeError, ValueError, OverflowError):
+            return default
+        return result if result == result else default
+    return default
+
+
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "yes", "y", "1"}:
+            return True
+        if lowered in {"false", "no", "n", "0", ""}:
+            return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if value is None:
+        return default
+    return bool(value)
 
 
 def _parse_critique(message: Any) -> dict[str, Any]:
@@ -590,15 +644,34 @@ def _parse_critique(message: Any) -> dict[str, Any]:
     cleaned = cleaned.strip()
 
     try:
-        data = json.loads(cleaned)
-    except json.JSONDecodeError:
+        parsed = json.loads(cleaned)
+    except (json.JSONDecodeError, TypeError, ValueError):
         logger.warning("node.critique.json_error", raw=raw)
-        data = {}
+        parsed = {}
+    if not isinstance(parsed, dict):
+        logger.warning("node.critique.non_object", raw=raw)
+        parsed = {}
+
+    score = _coerce_float(parsed.get("score", 0.0), default=0.0)
+    # Scores are defined on a 1-10 scale; clamp malformed out-of-range values.
+    score = max(0.0, min(10.0, score))
+    hallucination = _coerce_float(
+        parsed.get("hallucination", parsed.get("hallucination_score", 0.0)),
+        default=0.0,
+    )
+    hallucination = max(0.0, min(1.0, hallucination))
+
+    raw_feedback = parsed.get("feedback")
+    if isinstance(raw_feedback, str) and raw_feedback.strip():
+        feedback = raw_feedback
+    else:
+        feedback = raw if raw.strip() else "Provide clearer evidence alignment."
+
     return {
-        "score": float(data.get("score", 0)),
-        "hallucination_score": float(data.get("hallucination", data.get("hallucination_score", 0))),
-        "is_vague": bool(data.get("vague", data.get("is_vague", False))),
-        "feedback": data.get("feedback", raw),
+        "score": score,
+        "hallucination_score": hallucination,
+        "is_vague": _coerce_bool(parsed.get("vague", parsed.get("is_vague", False))),
+        "feedback": feedback,
     }
 
 

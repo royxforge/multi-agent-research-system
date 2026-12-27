@@ -35,6 +35,7 @@ class AgentState(TypedDict, total=False):
     max_search_results: int
     provider: str
     openrouter_api_key: str | None
+    api_key: str | None
     model: str | None
     critic_strictness: int
     uploaded_content: str | None
@@ -51,6 +52,8 @@ class AgentState(TypedDict, total=False):
     top_p: float
 
     # Zero-knowledge encryption fields (never persisted to disk, in-memory only)
+    encrypted_api_key: str | None
+    encryption_iv: str | None
     encryption_passphrase: str | None
     encryption_salt: str | None
 

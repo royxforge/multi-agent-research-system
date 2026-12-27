@@ -157,7 +157,11 @@ export function ReportView({ data, provider, model }: Props) {
 
   /* ─── Lifecycle ─── */
   useEffect(() => {
-    return () => window.speechSynthesis.cancel()
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel()
+      }
+    }
   }, [])
 
   useEffect(() => {
@@ -198,11 +202,14 @@ export function ReportView({ data, provider, model }: Props) {
   }
 
   const toggleSpeech = () => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return
     if (isSpeaking) { window.speechSynthesis.cancel(); setIsSpeaking(false) }
     else {
       const text = stripMarkdown(data.final_report || 'No content.')
       const u = new SpeechSynthesisUtterance(text)
-      u.onend = () => setIsSpeaking(false); u.rate = 1.1
+      u.onend = () => setIsSpeaking(false)
+      u.onerror = () => setIsSpeaking(false)
+      u.rate = 1.1
       window.speechSynthesis.speak(u); setIsSpeaking(true)
     }
   }

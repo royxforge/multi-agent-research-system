@@ -21,8 +21,17 @@ logger = structlog.get_logger(__name__)
 USER_AGENT = "Multi-Agent-Research-System/1.0"
 REFERENCE_MARKERS = ("references", "bibliography", "acknowledgements")
 MAX_PDF_BYTES = 15 * 1024 * 1024
+MAX_REDIRECTS = 5
 ALLOWED_SCHEMES = frozenset({"http", "https"})
 BLOCKED_METADATA_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal"})
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+# Matches a reference heading marker as a standalone word (optionally after
+# markdown heading marks / section numbering), so "preferences" or
+# "bibliographic" never trigger a cutoff.
+_REFERENCE_MARKER_RE = re.compile(
+    r"(?i)(?<![a-z])(?:references|bibliography|acknowledg(?:e)?ments)\b"
+)
 
 _session: aiohttp.ClientSession | None = None
 
@@ -43,12 +52,26 @@ async def close_shared_session() -> None:
     _session = None
 
 
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True for addresses that must never be fetched (SSRF guard)."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
 def _validate_url(url: str) -> str:
     """Allowlist http/https schemes and block private IP/metadata targets."""
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ALLOWED_SCHEMES:
         raise ValueError(f"Unsupported URL scheme: {parsed.scheme!r}")
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if not host or host in BLOCKED_METADATA_HOSTS:
         raise ValueError(f"Blocked PDF host: {host!r}")
     try:
@@ -60,9 +83,34 @@ def _validate_url(url: str) -> str:
             ip = ipaddress.ip_address(info[4][0])
         except ValueError:
             continue
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        if _is_blocked_ip(ip):
             raise ValueError(f"Blocked private/link-local PDF target: {host!r}")
     return url
+
+
+def _resolve_redirect(current_url: str, location: str | None) -> str:
+    """Resolve a redirect Location and re-validate the target against SSRF rules."""
+    if not location or not location.strip():
+        raise ValueError(f"Redirect without Location header from {current_url!r}")
+    target = urllib.parse.urljoin(current_url, location.strip())
+    return _validate_url(target)
+
+
+def _check_peer_ip(peername: object, url: str) -> None:
+    """Verify the actual connected peer is not a private/link-local address.
+
+    Mitigates DNS-rebinding races where a hostname resolves to a public IP
+    during ``_validate_url`` and to a private IP when the socket connects.
+    """
+    if not isinstance(peername, (tuple, list)) or not peername:
+        return
+    host = str(peername[0]).split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if _is_blocked_ip(ip):
+        raise ValueError(f"Blocked private/link-local PDF target (peer): {url!r}")
 
 
 def _check_content_type(content_type: str, url: str) -> None:
@@ -110,22 +158,36 @@ class PDFProcessor:
 
     async def _download_pdf_async(self, url: str) -> Optional[bytes]:
         try:
-            _validate_url(url)
+            current_url = _validate_url(url)
             session = await _get_session()
-            async with session.get(url, headers={"User-Agent": USER_AGENT}, timeout=15) as response:
-                if response.status != 200:
-                    logger.warning("pdf.download.status_error", url=url, status=response.status)
-                    return None
-                _check_content_type(response.headers.get("Content-Type", ""), url)
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in response.content.iter_chunked(64 * 1024):
-                    total += len(chunk)
-                    if total > MAX_PDF_BYTES:
-                        logger.warning("pdf.download.too_large", url=url, total=total)
+            # Disable automatic redirects: every hop must be re-validated so a
+            # public URL cannot redirect to localhost/metadata endpoints.
+            for _ in range(MAX_REDIRECTS + 1):
+                async with session.get(
+                    current_url,
+                    headers={"User-Agent": USER_AGENT},
+                    timeout=15,
+                    allow_redirects=False,
+                ) as response:
+                    if response.status in _REDIRECT_STATUSES:
+                        location = response.headers.get("Location")
+                        current_url = _resolve_redirect(current_url, location)
+                        continue
+                    if response.status != 200:
+                        logger.warning("pdf.download.status_error", url=current_url, status=response.status)
                         return None
-                    chunks.append(chunk)
-                return b"".join(chunks)
+                    _check_peer_ip(_aiohttp_peername(response), current_url)
+                    _check_content_type(response.headers.get("Content-Type", ""), current_url)
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        total += len(chunk)
+                        if total > MAX_PDF_BYTES:
+                            logger.warning("pdf.download.too_large", url=current_url, total=total)
+                            return None
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+            raise ValueError(f"Too many redirects for PDF URL: {url!r}")
         except ValueError:
             raise
         except Exception as exc:
@@ -191,11 +253,48 @@ def parse_pdf(url: str) -> str:
     return cleaned
 
 
+class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """urllib redirect handler that re-validates every redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _aiohttp_peername(response: object) -> object:
+    """Best-effort extraction of the connected peer address from aiohttp."""
+    connection = getattr(response, "connection", None)
+    transport = getattr(connection, "transport", None) if connection is not None else None
+    if transport is None:
+        return None
+    try:
+        return transport.get_extra_info("peername")
+    except Exception:
+        return None
+
+
+def _urllib_peername(response: object) -> object:
+    """Best-effort extraction of the connected peer address from urllib."""
+    fp = getattr(response, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is None:
+        return None
+    try:
+        return sock.getpeername()
+    except Exception:
+        return None
+
+
 def _download_pdf(url: str) -> bytes:
     _validate_url(url)
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=15) as response:  # nosec: B310
-        _check_content_type(response.headers.get_content_type(), url)
+    opener = urllib.request.build_opener(_ValidatingRedirectHandler())
+    with opener.open(request, timeout=15) as response:  # nosec: B310
+        resolved_url = getattr(response, "url", None) or getattr(response, "geturl", lambda: url)()
+        _check_peer_ip(_urllib_peername(response), resolved_url)
+        _check_content_type(response.headers.get_content_type(), resolved_url)
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -261,12 +360,16 @@ def _has_two_columns(left: List[Tuple[float, str]], right: List[Tuple[float, str
 
 
 def _strip_reference_sections(text: str) -> str:
-    lower = text.lower()
+    """Drop trailing References/Bibliography/Acknowledgements sections.
+
+    Only standalone marker words in the second half of the document count, and
+    whole-word matching avoids false cutoffs on words like "preferences".
+    """
     cutoff = len(text)
-    for marker in REFERENCE_MARKERS:
-        idx = lower.rfind(marker)
-        if idx != -1 and idx > len(text) * 0.5:
-            cutoff = min(cutoff, idx)
+    for match in _REFERENCE_MARKER_RE.finditer(text):
+        idx = match.start()
+        if idx > len(text) * 0.5 and idx < cutoff:
+            cutoff = idx
     cleaned = text[:cutoff]
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned.strip()

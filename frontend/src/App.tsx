@@ -240,19 +240,22 @@ function App() {
   ) => {
     setResearchProvider(provider)
     setResearchModel(model)
+    // When the API key was encrypted client-side, never also send the
+    // plaintext key or the passphrase without ciphertext.
+    const useEncrypted = Boolean(encryptedApiKey && encryptionIv && encryptionSalt && passphrase)
     executeResearch({
       topic,
       max_depth: depth,
       num_papers: numPapers,
       provider,
-      openrouter_api_key: apiKey,
-      api_key: apiKey,
+      openrouter_api_key: useEncrypted ? undefined : apiKey,
+      api_key: useEncrypted ? undefined : apiKey,
       model,
       critic_strictness: strictness,
-      encrypted_api_key: encryptedApiKey,
-      encryption_iv: encryptionIv,
-      encryption_salt: encryptionSalt,
-      encryption_passphrase: passphrase,
+      encrypted_api_key: useEncrypted ? encryptedApiKey : undefined,
+      encryption_iv: useEncrypted ? encryptionIv : undefined,
+      encryption_salt: useEncrypted ? encryptionSalt : undefined,
+      encryption_passphrase: useEncrypted ? passphrase : undefined,
       uploaded_content: uploadedContent,
     })
   }

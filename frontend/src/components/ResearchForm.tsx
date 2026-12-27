@@ -292,6 +292,7 @@ export function ResearchForm({ onSubmit, isLoading, selectedTopic, encryptionPas
   const [model, setModel] = useState('')
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [showUpload, setShowUpload] = useState(false)
+  const [submitError, setSubmitError] = useState<string | null>(null)
   const [uploadedFiles, setUploadedFiles] = useState<UploadResult[]>(() => {
     try {
       const stored = localStorage.getItem(UPLOADED_FILES_KEY)
@@ -435,6 +436,7 @@ export function ResearchForm({ onSubmit, isLoading, selectedTopic, encryptionPas
     e.preventDefault()
     if (!topic.trim()) return
 
+    setSubmitError(null)
     let encApiKey: string | undefined
     let encIv: string | undefined
     let encSalt: string | undefined
@@ -448,7 +450,10 @@ export function ResearchForm({ onSubmit, isLoading, selectedTopic, encryptionPas
           encIv = result.iv
           encSalt = result.salt
         } catch (err) {
-          console.error('Encryption failed, falling back to plaintext', err)
+          // Never silently downgrade an encrypted request to plaintext.
+          console.error('Encryption failed', err)
+          setSubmitError('Could not encrypt your API key with the session passphrase. Submission cancelled to avoid sending the key in plaintext.')
+          return
         }
       }
     }
@@ -568,6 +573,13 @@ export function ResearchForm({ onSubmit, isLoading, selectedTopic, encryptionPas
           </motion.div>
         )}
       </AnimatePresence>
+
+      {submitError && (
+        <div className="mt-3 flex items-start gap-2 px-3 py-2 rounded-lg bg-red-50/80 dark:bg-red-950/30 border border-red-200/60 dark:border-red-900/50 text-[11px] text-red-600 dark:text-red-400">
+          <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+          <span>{submitError}</span>
+        </div>
+      )}
 
       {/* Actions row: Upload + Advanced toggle */}
       <div className="flex items-center justify-center gap-2 mt-4">
