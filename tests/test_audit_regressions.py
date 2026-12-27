@@ -486,7 +486,7 @@ def test_research_stream_runs_graph_once_and_returns_streamed_result(client, mon
             raise AssertionError("stream endpoint must not invoke the graph twice")
 
     graph = FakeGraph()
-    monkeypatch.setattr(api_module.app.state, "graph", graph)
+    monkeypatch.setattr(api_module.app.state, "graph", graph, raising=False)
     response = client.post(
         "/research/stream",
         json={"topic": "Stream test", "provider": "openai", "api_key": "sk-stream-key"},
@@ -519,7 +519,7 @@ def test_research_stream_error_is_sanitized(client, monkeypatch, tmp_path):
         async def ainvoke(self, state):  # pragma: no cover
             raise AssertionError("must not be called")
 
-    monkeypatch.setattr(api_module.app.state, "graph", ExplodingGraph())
+    monkeypatch.setattr(api_module.app.state, "graph", ExplodingGraph(), raising=False)
     response = client.post("/research/stream", json={"topic": "Broken", "provider": "ollama"})
     assert response.status_code == 200
     assert "top-secret" not in response.text
@@ -553,7 +553,7 @@ def test_research_endpoint_passes_api_key_and_encryption_fields(client, monkeypa
             )
             return {**state, "documents": documents, "draft": "# Draft [S1] [S2]"}
 
-    monkeypatch.setattr(api_module.app.state, "graph", FakeGraph())
+    monkeypatch.setattr(api_module.app.state, "graph", FakeGraph(), raising=False)
     response = client.post(
         "/research",
         json={

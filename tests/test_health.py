@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 try:
-    from src.api import app as _real_app
+    from src.api import _get_research_graph, app as _real_app
 
     _HAS_APP = True
 except ImportError:  # pragma: no cover - depends on optional langchain-ollama
@@ -59,7 +59,7 @@ class TestHealthEndpoint:
     def test_unready_instance_answers_503(self):
         """A probe that only checks the status code must see the failure."""
         client = TestClient(_real_app)
-        original = _real_app.state.graph
+        original = _get_research_graph()
         _real_app.state.graph = None
         try:
             response = client.get("/health")
@@ -69,6 +69,14 @@ class TestHealthEndpoint:
         assert response.status_code == 503
         assert response.json()["status"] == "degraded"
         assert response.json()["healthy"] is False
+
+    def test_health_recovers_when_graph_state_is_missing(self, monkeypatch):
+        monkeypatch.delattr(_real_app.state, "graph", raising=False)
+
+        response = TestClient(_real_app).get("/health")
+
+        assert response.status_code == 200
+        assert response.json()["graph_loaded"] is True
 
     def test_health_reports_the_release_version(self):
         """The probe must not advertise a stale version."""

@@ -132,7 +132,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.state.graph = build_research_graph()
+_DEFAULT_GRAPH = build_research_graph()
+app.state.graph = _DEFAULT_GRAPH
+
+
+def _get_research_graph():
+    """Return the configured graph, recovering the default if app state was reset."""
+    try:
+        return app.state.graph
+    except AttributeError:
+        app.state.graph = _DEFAULT_GRAPH
+        return _DEFAULT_GRAPH
 
 # ── Trending topics cache ──────────────────────────────────────────
 _TRENDING_CACHE: dict[str, object] = {"topics": [], "timestamp": 0.0}
@@ -272,7 +282,7 @@ async def health(probe: bool = False) -> dict:
         # With a probe we actually know whether a backend can serve requests.
         llm_ready = ollama_reachable or any_remote_configured
 
-    graph_loaded = app.state.graph is not None
+    graph_loaded = _get_research_graph() is not None
     # Without a probe only the process itself is checked (fast liveness); with
     # a probe an unreachable default backend degrades readiness instead of
     # reporting healthy forever just because "ollama" needs no credentials.
@@ -308,7 +318,7 @@ async def get_trending_topics():
 
 @app.post("/research/stream")
 async def run_research_stream(request: ResearchRequest):
-    graph = getattr(app.state, "graph", None)
+    graph = _get_research_graph()
     if graph is None:
         graph = build_research_graph()
         app.state.graph = graph
@@ -446,7 +456,7 @@ async def run_research_stream(request: ResearchRequest):
 
 @app.post("/research", response_model=ResearchResponse)
 async def run_research(request: ResearchRequest) -> ResearchResponse:
-    graph = getattr(app.state, "graph", None)
+    graph = _get_research_graph()
     if graph is None:
         logger.warning("graph.not_initialized")
         graph = build_research_graph()

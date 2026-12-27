@@ -410,7 +410,7 @@ class TestApiDataFlow:
     """Verify uploaded_content flows through the API into AgentState."""
 
     def test_uploaded_content_passed_to_agent_state(self):
-        with patch.object(_real_app.state, "graph") as mock_graph:
+        with patch.object(_real_app.state, "graph", create=True) as mock_graph:
             async def mock_ainvoke(state: AgentState) -> AgentState:
                 assert state["uploaded_content"] == "Hello from PDF"
                 assert state["metadata"]["has_uploaded_content"] is True
@@ -435,7 +435,7 @@ class TestApiDataFlow:
             assert data["topic"] == "Integration test"
 
     def test_no_upload_when_omitted(self):
-        with patch.object(_real_app.state, "graph") as mock_graph:
+        with patch.object(_real_app.state, "graph", create=True) as mock_graph:
             async def mock_ainvoke(state: AgentState) -> AgentState:
                 assert state.get("uploaded_content") is None
                 assert state["metadata"]["has_uploaded_content"] is False
@@ -464,7 +464,7 @@ class TestApiDataFlowVariations:
         """100K chars of uploaded_content passes through the API."""
         large = "Large content test. " * 6000  # ~114K chars
 
-        with patch.object(_real_app.state, "graph") as mock_graph:
+        with patch.object(_real_app.state, "graph", create=True) as mock_graph:
             async def mock_ainvoke(state: AgentState) -> AgentState:
                 assert state["uploaded_content"] is not None
                 assert len(state["uploaded_content"]) > 100000
@@ -490,7 +490,7 @@ class TestApiDataFlowVariations:
         """Unicode and emoji in uploaded_content are preserved through the API."""
         unicode_text = "CJK: \u4e2d\u6587\nEmoji: \U0001f52c\U0001f9ea\nMath: \u03a3\u222b"
 
-        with patch.object(_real_app.state, "graph") as mock_graph:
+        with patch.object(_real_app.state, "graph", create=True) as mock_graph:
             async def mock_ainvoke(state: AgentState) -> AgentState:
                 assert "\u4e2d\u6587" in state["uploaded_content"]
                 assert "\U0001f52c" in state["uploaded_content"]
@@ -516,7 +516,7 @@ class TestApiDataFlowVariations:
         """XML/JSON-like content passes through the API correctly."""
         special = '<script>alert(1)</script>\n{"key": "val"}\nLine 1\nLine 2'
 
-        with patch.object(_real_app.state, "graph") as mock_graph:
+        with patch.object(_real_app.state, "graph", create=True) as mock_graph:
             async def mock_ainvoke(state: AgentState) -> AgentState:
                 assert "<script>" in state["uploaded_content"]
                 assert '{"key": "val"}' in state["uploaded_content"]
@@ -539,7 +539,7 @@ class TestApiDataFlowVariations:
 
     def test_empty_string_content(self):
         """Empty string uploaded_content is treated as no upload."""
-        with patch.object(_real_app.state, "graph") as mock_graph:
+        with patch.object(_real_app.state, "graph", create=True) as mock_graph:
             async def mock_ainvoke(state: AgentState) -> AgentState:
                 # Empty string is falsy, agent treats it as no upload
                 assert state["uploaded_content"] == ""
@@ -572,7 +572,7 @@ class TestApiDataFlowVariations:
             "It contains additional data."
         )
 
-        with patch.object(_real_app.state, "graph") as mock_graph:
+        with patch.object(_real_app.state, "graph", create=True) as mock_graph:
             async def mock_ainvoke(state: AgentState) -> AgentState:
                 assert "paper1.pdf" in state["uploaded_content"]
                 assert "paper2.pdf" in state["uploaded_content"]
@@ -609,7 +609,7 @@ class TestApiDataFlowVariations:
             "Content of the third paper about machine learning."
         )
 
-        with patch.object(_real_app.state, "graph") as mock_graph:
+        with patch.object(_real_app.state, "graph", create=True) as mock_graph:
             async def mock_ainvoke(state: AgentState) -> AgentState:
                 content = state["uploaded_content"]
                 assert "paper1.pdf" in content
